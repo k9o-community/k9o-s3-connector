@@ -1,0 +1,418 @@
+openapi: "3.1.0"
+info:
+  title: S3 connector Runtime API
+  description: |
+    Runtime API of the S3 connector extension. Five operator routes each make one Amazon S3 call through the platform's
+    credential egress on the `aws-s3` role: put, get, head, delete and a one-page list of one bucket. `GET /buckets` answers
+    which buckets a call may name, and `GET /connection` reports the credential binding and the install settings to the
+    Console page and makes no S3 call.
+
+    The AWS access key, the buckets and the regions are bound to the install in the Console: either a list of up to 16
+    buckets, or `*` (any bucket the key's own account owns, inside the path patterns the extension declares), and up to four
+    regional hosts. The platform signs each request and names the key's account on it; the extension holds no key. Every
+    object call names its `bucket` (and its `region` when more than one is bound). A bucket the binding does not admit is
+    refused with `K9O_ACCESS_DENIED` (reason `bucket_not_allowed`) before anything is sent, and the platform refuses it again,
+    along with any administration call and any copy, grant or ACL header. Writing and deleting are on once the key is bound;
+    there is no setting that turns a call on or off.
+
+    The routes need the project role PROJECT_ADMIN. Each builds the S3 request only from the fields listed here and answers
+    the fields listed here. A request body never changes an install setting. An object is at most 524288 bytes (512 KiB), as
+    standard base64 in both directions. Errors have the form `{ "error": { "code", "message", "context" } }`.
+  version: "0.2.0"
+  contact:
+    name: Kilimanjaro
+    url: https://kilimanjaro.dev
+
+servers:
+  - url: "https://{orgSlug}.{apiHost}/@{projectSlug}/extensions/s3-connector/v1"
+    description: S3 connector runtime API (project-scoped)
+    variables:
+      orgSlug:
+        default: "my-org"
+        description: Organisation slug
+      apiHost:
+        default: "api-host"
+        description: The deployment's API host, filled from deployment config by the Console and CLI
+      projectSlug:
+        default: "my-project"
+        description: Project slug (kebab-case; `[a-z][a-z0-9-]{1,62}`)
+
+tags:
+  - name: objects
+    description: Put, get, head, delete and list
+  - name: buckets
+    description: The buckets a call may name
+  - name: connection
+    description: Console connection page
+
+paths:
+
+  /objects/put:
+    post:
+      operationId: objects_put
+      x-k9o-method: "objects.put"
+      summary: Write one object
+      description: |
+        One S3 `PutObject` into the named bucket. Sets the content type and nothing else. The key
+        must be 1 to 1024 bytes of UTF-8 with no control character, no leading, doubled or trailing slash, no backslash and no
+        `.` or `..` segment, and must start with the Object prefix setting.
+      tags: [objects]
+      security:
+        - operatorJwt: []
+      x-min-role: PROJECT_ADMIN
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [bucket, key, content_base64]
+              properties:
+                bucket: { $ref: "#/components/schemas/BucketName" }
+                region: { $ref: "#/components/schemas/RegionName" }
+                key: { type: string, minLength: 1, maxLength: 1024 }
+                content_base64: { type: string, description: "The object's bytes as standard base64 with padding; at most 524288 bytes once decoded." }
+                content_type: { type: string, maxLength: 255, default: application/octet-stream }
+              additionalProperties: true
+      responses:
+        "200":
+          description: The object was written.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PutResult" }
+        "400": { $ref: "#/components/responses/Invalid" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Refused" }
+        "409": { $ref: "#/components/responses/NotBound" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "502": { $ref: "#/components/responses/Upstream" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /objects/get:
+    post:
+      operationId: objects_get
+      x-k9o-method: "objects.get"
+      summary: Read one object
+      description: One S3 `GetObject` from the named bucket. The object must be at most the Largest object setting (524288 bytes at most).
+      tags: [objects]
+      security:
+        - operatorJwt: []
+      x-min-role: PROJECT_ADMIN
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/KeyBody" }
+      responses:
+        "200":
+          description: The object.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GetResult" }
+        "400": { $ref: "#/components/responses/Invalid" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Refused" }
+        "404":
+          description: "S3_CONNECTOR_OBJECT_NOT_FOUND: S3 answered 404."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
+        "409": { $ref: "#/components/responses/NotBound" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "502": { $ref: "#/components/responses/Upstream" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /objects/head:
+    post:
+      operationId: objects_head
+      x-k9o-method: "objects.head"
+      summary: Check one object
+      description: One S3 `HeadObject` on the named bucket. An object that does not exist is a 200 with `exists` false.
+      tags: [objects]
+      security:
+        - operatorJwt: []
+      x-min-role: PROJECT_ADMIN
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/KeyBody" }
+      responses:
+        "200":
+          description: Whether the object exists, and its metadata.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HeadResult" }
+        "400": { $ref: "#/components/responses/Invalid" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Refused" }
+        "409": { $ref: "#/components/responses/NotBound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "502": { $ref: "#/components/responses/Upstream" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /objects/delete:
+    post:
+      operationId: objects_delete
+      x-k9o-method: "objects.delete"
+      summary: Delete one object
+      description: One S3 `DeleteObject` in the named bucket. Never names a version.
+      tags: [objects]
+      security:
+        - operatorJwt: []
+      x-min-role: PROJECT_ADMIN
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/KeyBody" }
+      responses:
+        "200":
+          description: The delete was accepted. S3 answers the same for an object that did not exist.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DeleteResult" }
+        "400": { $ref: "#/components/responses/Invalid" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Refused" }
+        "409": { $ref: "#/components/responses/NotBound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "502": { $ref: "#/components/responses/Upstream" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /objects:
+    get:
+      operationId: objects_list
+      x-k9o-method: "objects.list"
+      summary: List one page of objects
+      description: |
+        One S3 `ListObjectsV2` on the named bucket, one page. Asks only for `list-type=2`, `prefix`, `continuation-token` and `max-keys`; any other
+        query parameter on this request is ignored. When the Object prefix setting is set, `prefix` defaults to it and must
+        start with it.
+      tags: [objects]
+      security:
+        - operatorJwt: []
+      x-min-role: PROJECT_ADMIN
+      parameters:
+        - { name: bucket, in: query, required: true, schema: { $ref: "#/components/schemas/BucketName" } }
+        - { name: region, in: query, required: false, description: "One of the bound regions. Required when more than one is bound.", schema: { $ref: "#/components/schemas/RegionName" } }
+        - { name: prefix, in: query, required: false, schema: { type: string, maxLength: 1024 } }
+        - { name: continuation_token, in: query, required: false, description: "The next_token of the page before.", schema: { type: string, maxLength: 1024 } }
+        - { name: max_keys, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
+      responses:
+        "200":
+          description: One page.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ListResult" }
+        "400": { $ref: "#/components/responses/Invalid" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Refused" }
+        "409": { $ref: "#/components/responses/NotBound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "502": { $ref: "#/components/responses/Upstream" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /buckets:
+    get:
+      operationId: buckets_list
+      x-k9o-method: "buckets.list"
+      summary: The buckets a call may name
+      description: |
+        Under a list of buckets, answers the list from the binding: no S3 call, nothing counted against the per-minute limit.
+        Under `*`, makes one S3 listing of the key's account and answers the bucket names only; a name outside the bucket
+        rule is counted in `skipped`, not shown.
+      tags: [buckets]
+      security:
+        - operatorJwt: []
+      x-min-role: PROJECT_ADMIN
+      parameters:
+        - { name: region, in: query, required: false, description: "Under `*` only: the bound region the listing is sent to. Required when more than one is bound.", schema: { $ref: "#/components/schemas/RegionName" } }
+      responses:
+        "200":
+          description: The buckets.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BucketsResult" }
+        "400": { $ref: "#/components/responses/Invalid" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Refused" }
+        "409": { $ref: "#/components/responses/NotBound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "502": { $ref: "#/components/responses/Upstream" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /connection:
+    get:
+      operationId: connection_status
+      x-k9o-method: "connection.status"
+      summary: The credential binding and the install settings
+      description: Reads the binding and the settings. Makes no S3 call and counts nothing against the per-minute limit.
+      tags: [connection]
+      security:
+        - operatorJwt: []
+      x-min-role: PROJECT_ADMIN
+      responses:
+        "200":
+          description: The connection.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ConnectionResult" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Refused" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+components:
+  securitySchemes:
+    operatorJwt:
+      type: http
+      scheme: bearer
+      description: The operator's signed-in token, verified by the gateway.
+  responses:
+    Invalid:
+      description: "S3_CONNECTOR_INVALID_REQUEST: a field is missing or outside its rule. `context.field` and `context.reason` name it. Nothing was sent."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorBody" }
+    Unauthenticated:
+      description: No signed-in operator.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorBody" }
+    Refused:
+      description: "The operator lacks PROJECT_ADMIN (FORBIDDEN); the bucket is not one the binding admits (K9O_ACCESS_DENIED, reason bucket_not_allowed); the region is not bound (reason region_not_bound); the path is outside the binding's path patterns (reason path_outside_patterns); the key is outside the Object prefix (reason key_outside_prefix); or the platform refused the request (reason operation_refused, copy_source_refused, owner_account_unbound or destination_refused)."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorBody" }
+    NotBound:
+      description: "K9O_STATE_CONFLICT with reason credential_not_bound: no S3 credential is bound to this install. Nothing was sent."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorBody" }
+    TooLarge:
+      description: "S3_CONNECTOR_OBJECT_TOO_LARGE: the object is over the Largest object setting or the platform's one-call limit. context.reason names which."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorBody" }
+    RateLimited:
+      description: "K9O_RATE_LIMITED: this install's per-minute limit for S3 calls (or the platform's send limit) is reached. Nothing was sent."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorBody" }
+    Upstream:
+      description: "S3_CONNECTOR_ACCESS_DENIED (S3 answered 401 or 403) or K9O_UPSTREAM_UNAVAILABLE (S3 could not be reached, answered another error, or answered something unreadable; context.status is the status). Never retried."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorBody" }
+    Unavailable:
+      description: "settings_unavailable, destination_unavailable or rate_counter_unavailable, or S3_CONNECTOR_VENDOR_RATE_LIMITED (S3 answered 429). Nothing was sent unless the code is S3_CONNECTOR_VENDOR_RATE_LIMITED."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorBody" }
+  schemas:
+
+    ErrorBody:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            context:
+              type: object
+              additionalProperties: true
+
+    BucketName:
+      type: string
+      minLength: 3
+      maxLength: 63
+      description: "A general-purpose bucket name. It must be one the binding admits: on the bound list, or any name that passes the rule when the binding is `*`."
+
+    RegionName:
+      type: string
+      pattern: "^[a-z]{2}(-[a-z]+)+-[0-9]$"
+
+    KeyBody:
+      type: object
+      required: [bucket, key]
+      properties:
+        bucket: { $ref: "#/components/schemas/BucketName" }
+        region: { $ref: "#/components/schemas/RegionName" }
+        key: { type: string, minLength: 1, maxLength: 1024 }
+      additionalProperties: true
+
+    PutResult:
+      type: object
+      properties:
+        etag: { type: [string, "null"], description: "The entity tag without quotes." }
+
+    GetResult:
+      type: object
+      properties:
+        content_base64: { type: string }
+        content_type: { type: [string, "null"] }
+        etag: { type: [string, "null"] }
+        size: { type: integer, minimum: 0 }
+
+    HeadResult:
+      type: object
+      properties:
+        exists: { type: boolean }
+        size: { type: [integer, "null"], minimum: 0 }
+        etag: { type: [string, "null"] }
+        content_type: { type: [string, "null"] }
+        last_modified: { type: [string, "null"], format: date-time }
+
+    DeleteResult:
+      type: object
+      properties:
+        ok: { type: boolean }
+
+    ListEntry:
+      type: object
+      properties:
+        key: { type: string }
+        size: { type: [integer, "null"], minimum: 0 }
+        last_modified: { type: [string, "null"], format: date-time }
+        etag: { type: [string, "null"] }
+
+    ListResult:
+      type: object
+      properties:
+        entries:
+          type: array
+          maxItems: 1000
+          items: { $ref: "#/components/schemas/ListEntry" }
+        is_truncated: { type: boolean }
+        next_token: { type: [string, "null"], description: "Pass as continuation_token for the next page. Null when there is no next page." }
+        skipped: { type: integer, minimum: 0, description: "Entries left out because their key cannot be shown (empty, over 1024 bytes, or holding a control character)." }
+
+    BucketsResult:
+      type: object
+      properties:
+        scope: { type: string, enum: [allow_list, wildcard] }
+        buckets: { type: array, items: { type: string } }
+        regions: { type: array, maxItems: 4, items: { type: string }, description: "The bound regions." }
+        skipped: { type: integer, minimum: 0, description: "Under `*`: names left out because they are outside the bucket rule." }
+
+    ConnectionResult:
+      type: object
+      properties:
+        bound: { type: boolean }
+        scope: { type: [string, "null"], enum: [allow_list, wildcard, null] }
+        buckets: { type: [array, "null"], maxItems: 16, items: { type: string }, description: "The bound list; null under `*` and when not bound." }
+        path_patterns: { type: [array, "null"], items: { type: string }, description: "Under `*`: the patterns that still bound every path, with the bucket filled in." }
+        owner_account: { type: [string, "null"], description: "The 12-digit account the platform pinned for the key." }
+        regions: { type: array, maxItems: 4, items: { type: string } }
+        checked_at: { type: string, format: date-time }
+        settings:
+          type: [object, "null"]
+          properties:
+            object_prefix: { type: string }
+            max_object_bytes: { type: integer }
+            outbound_rate_limit_per_minute: { type: integer }
